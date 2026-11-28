@@ -257,6 +257,10 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_ready() {
         /* Ignore Ping messages */
       } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_PING && PD_NUMOBJ_GET(&tempMessage) == 0) {
         // return waitForEvent(PESinkReady, (uint32_t)Notifications::ALL);
+        /* A late EPR_KeepAlive_Ack (after we stopped waiting): accept it, never answer Not_Supported */
+      } else if ((tempMessage.hdr & PD_HDR_EXT) && PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_EXTENDED_CONTROL && tempMessage.data[0] == PD_EXTENDED_CONTROL_TYPE_EPR_KEEPALIVE_ACK) {
+        negotiationOfEPRInProgress = false;
+        EPRTimeLastEvent           = getTimeStamp();
         /* DR_Swap messages are not supported */
       } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_DR_SWAP && PD_NUMOBJ_GET(&tempMessage) == 0) {
         return PESinkSendNotSupported;
@@ -633,9 +637,8 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_request_epr() {
 }
 
 PolicyEngine::policy_engine_state PolicyEngine::pe_sink_send_epr_keep_alive() {
-  while (incomingMessages.getOccupied()) {
-    incomingMessages.pop(nullptr);
-  }
+  // Do not discard queued messages here: anything the source sent (e.g. a request we must answer)
+  // is kept, carried through the GoodCRC wait, and handed back to Ready after the ACK wait.
   negotiationOfEPRInProgress = true;
   tempMessage.hdr            = PD_HDR_EXT | this->hdr_template | PD_NUMOBJ(1) | PD_MSGTYPE_EXTENDED_CONTROL;
   tempMessage.exthdr         = (PD_EXTHDR_DATA_SIZE & 2) << PD_EXTHDR_DATA_SIZE_SHIFT | PD_EXTHDR_CHUNKED;
@@ -648,13 +651,30 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_wait_epr_keep_alive_ack(
   // We want to wait for an ACK for the epr message
   // Consume the RX event along with the queued messages, so waitForEvent() below really sleeps
   clearEvents((uint32_t)Notifications::MSG_RX);
-  while (incomingMessages.getOccupied()) {
-    incomingMessages.pop(&tempMessage);
-    if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_EXTENDED_CONTROL && tempMessage.data[0] == PD_EXTENDED_CONTROL_TYPE_EPR_KEEPALIVE_ACK) {
-      negotiationOfEPRInProgress = false;
-      EPRTimeLastEvent           = getTimeStamp();
-      return PESinkReady;
+  bool       acknowledged  = false;
+  bool       otherMessages = false;
+  const auto pending       = incomingMessages.getOccupied();
+  for (size_t i = 0; i < pending; ++i) {
+    pd_msg message;
+    incomingMessages.pop(&message);
+    if (PD_MSGTYPE_GET(&message) == PD_MSGTYPE_EXTENDED_CONTROL && message.data[0] == PD_EXTENDED_CONTROL_TYPE_EPR_KEEPALIVE_ACK) {
+      acknowledged = true;
+    } else {
+      // Not ours: keep it for Ready, which answers it (an unanswered source message ends in a reset)
+      incomingMessages.push(&message);
+      otherMessages = true;
     }
+  }
+  if (acknowledged) {
+    negotiationOfEPRInProgress = false;
+    EPRTimeLastEvent           = getTimeStamp();
+  }
+  if (acknowledged || otherMessages) {
+    if (otherMessages) {
+      notify(Notifications::MSG_RX);
+    }
+    // Without an ACK, EPRTimeLastEvent is unchanged, so Ready re-sends the keep-alive promptly
+    return PESinkReady;
   }
   // No ACK yet: sleep until a message arrives (or time out -> back to Ready, which re-sends), rather than returning
   // straight back into this state, which spins inside step() and never services the FUSB302 IRQ
