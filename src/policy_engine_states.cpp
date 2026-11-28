@@ -205,7 +205,8 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_transition_sink() {
         negotiationOfEPRInProgress = true;
         PolicyEngine::notify(Notifications::REQUEST_EPR);
       }
-      _explicit_contract = true;
+      _explicit_contract  = true;
+      _hard_reset_counter = 0;
 
       return PESinkReady;
     } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_SOURCE_CAPABILITIES) {
@@ -288,16 +289,19 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_ready() {
         return PESinkHandleSoftReset;
         /* PD 3.0 messges */
       } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_EPR_MODE && PD_NUMOBJ_GET(&tempMessage) > 0) {
-        if (tempMessage.bytes[0] == 3) {
+        const uint8_t eprAction = (tempMessage.obj[0] & PD_EPR_MODE_ACTION) >> PD_EPR_MODE_ACTION_SHIFT;
+        if (eprAction == 3) {
           is_epr = true;
           // return PESinkReady;
           // We start off from here, but let the message read loop run until all are read
-        } else if (tempMessage.bytes[0] == 4) {
-          is_epr = false;
+        } else if (eprAction == 4) {
+          is_epr                     = false;
+          negotiationOfEPRInProgress = false;
           return PESinkReady;
           // We attempted to enter EPR and failed, no need to renegotiate
-        } else if (tempMessage.bytes[0] == 5) {
-          is_epr = false;
+        } else if (eprAction == 5) {
+          is_epr                     = false;
+          negotiationOfEPRInProgress = false;
           return PESinkWaitCap; // We exited EPR so now need to renegotiate an SPR contract
         }
       } else if ((hdr_template & PD_HDR_SPECREV) == PD_SPECREV_3_0) {
@@ -476,15 +480,28 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_handle_epr_chunk() {
   if (tempMessage.exthdr & PD_EXTHDR_REQUEST_CHUNK) {
     return waitForEvent(PESinkWaitForHandleEPRChunk, (uint32_t)Notifications::ALL, TICK_MAX_DELAY);
   }
-  uint8_t chunk_index = PD_CHUNK_NUMBER_GET(&tempMessage);
+  const uint8_t chunk_index = PD_CHUNK_NUMBER_GET(&tempMessage);
+  const uint8_t numobj      = PD_NUMOBJ_GET(&tempMessage);
+  const size_t  offset      = (size_t)chunk_index * PD_MAX_EXT_MSG_CHUNK_LEN;
+  // A chunk always carries the 2-byte extended header, so numobj == 0 is malformed (and would make
+  // the length below negative); a chunk starting past the end of the buffer is malformed too.
+  if (numobj == 0 || offset >= sizeof(this->recent_epr_capabilities.data)) {
+    return PESinkSendSoftReset;
+  }
+  size_t chunkLen = 2 + (4 * (numobj - 1)); // Data bytes in this chunk
 
   if (chunk_index == 0) {
+    // Start from a clean buffer so PDOs from an earlier, longer message cannot be selected
+    memset(&this->recent_epr_capabilities, 0, sizeof(this->recent_epr_capabilities));
     // Copy first message directly over the object to set header,ext-header + start of PDO's
     memcpy(&this->recent_epr_capabilities, &tempMessage.bytes, sizeof(tempMessage.bytes));
   } else {
-    memcpy(&(this->recent_epr_capabilities.data[chunk_index * PD_MAX_EXT_MSG_CHUNK_LEN]), &(tempMessage.data), 2 + (4 * (PD_NUMOBJ_GET(&tempMessage) - 1)));
+    if (chunkLen > sizeof(this->recent_epr_capabilities.data) - offset) {
+      chunkLen = sizeof(this->recent_epr_capabilities.data) - offset;
+    }
+    memcpy(&(this->recent_epr_capabilities.data[offset]), &(tempMessage.data), chunkLen);
   }
-  const auto recievedLength = (PD_MAX_EXT_MSG_CHUNK_LEN * chunk_index) /*Bytes Implicit by chunk index*/ + 2 /*half PDO*/ + (4 * (PD_NUMOBJ_GET(&tempMessage) - 1) /* Data in this message*/);
+  const auto recievedLength = offset /*Bytes Implicit by chunk index*/ + 2 /*half PDO*/ + (4 * (numobj - 1) /* Data in this message*/);
 
   if ((recievedLength) >= PD_DATA_SIZE_GET(&this->recent_epr_capabilities)) {
     return PESinkEPREvalCap;
@@ -620,6 +637,8 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_send_epr_keep_alive() {
 
 PolicyEngine::policy_engine_state PolicyEngine::pe_sink_wait_epr_keep_alive_ack() {
   // We want to wait for an ACK for the epr message
+  // Consume the RX event along with the queued messages, so waitForEvent() below really sleeps
+  clearEvents((uint32_t)Notifications::MSG_RX);
   while (incomingMessages.getOccupied()) {
     incomingMessages.pop(&tempMessage);
     if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_EXTENDED_CONTROL && tempMessage.data[0] == PD_EXTENDED_CONTROL_TYPE_EPR_KEEPALIVE_ACK) {
@@ -628,6 +647,8 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_wait_epr_keep_alive_ack(
       return PESinkReady;
     }
   }
-  // Retry for ack
-  return PESinkWaitEPRKeepAliveAck;
+  // No ACK yet: sleep until a message arrives (or time out -> soft reset), rather than returning
+  // straight back into this state, which spins inside step() and never services the FUSB302 IRQ
+  // that would deliver the ACK.
+  return waitForEvent(PESinkWaitEPRKeepAliveAck, (uint32_t)Notifications::MSG_RX | (uint32_t)Notifications::RESET, PD_T_SENDER_RESPONSE);
 }
