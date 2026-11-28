@@ -534,6 +534,13 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_wait_event() {
   }
   if (currentEvents & (uint32_t)Notifications::TIMEOUT) {
     clearEvents(0xFFFFFF);
+    if (postNotificationEvalState == PESinkWaitEPRKeepAliveAck) {
+      // A lost EPR_KeepAlive_Ack is not a protocol error worth a Soft Reset: in EPR mode that ends in
+      // a Hard Reset from the source (VBUS drops, the iron reboots). EPRTimeLastEvent was not
+      // refreshed, so going back to Ready re-sends the keep-alive straight away; any message from
+      // the sink also restarts the source's EPR keep-alive timer.
+      return PESinkReady;
+    }
     if (postNotificationEvalState >= PESinkHandleSoftReset && postNotificationEvalState <= PESinkSendSoftResetResp) {
       // Timeout in soft reset, so reset state machine
       return PESinkStartup;
@@ -647,8 +654,8 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_wait_epr_keep_alive_ack(
       return PESinkReady;
     }
   }
-  // No ACK yet: sleep until a message arrives (or time out -> soft reset), rather than returning
+  // No ACK yet: sleep until a message arrives (or time out -> back to Ready, which re-sends), rather than returning
   // straight back into this state, which spins inside step() and never services the FUSB302 IRQ
   // that would deliver the ACK.
-  return waitForEvent(PESinkWaitEPRKeepAliveAck, (uint32_t)Notifications::MSG_RX | (uint32_t)Notifications::RESET, PD_T_SENDER_RESPONSE);
+  return waitForEvent(PESinkWaitEPRKeepAliveAck, (uint32_t)Notifications::MSG_RX | (uint32_t)Notifications::RESET, PD_T_EPR_KEEPALIVE_ACK);
 }
