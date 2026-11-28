@@ -257,10 +257,6 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_ready() {
         /* Ignore Ping messages */
       } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_PING && PD_NUMOBJ_GET(&tempMessage) == 0) {
         // return waitForEvent(PESinkReady, (uint32_t)Notifications::ALL);
-        /* A late EPR_KeepAlive_Ack (after we stopped waiting): accept it, never answer Not_Supported */
-      } else if ((tempMessage.hdr & PD_HDR_EXT) && PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_EXTENDED_CONTROL && tempMessage.data[0] == PD_EXTENDED_CONTROL_TYPE_EPR_KEEPALIVE_ACK) {
-        negotiationOfEPRInProgress = false;
-        EPRTimeLastEvent           = getTimeStamp();
         /* DR_Swap messages are not supported */
       } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_DR_SWAP && PD_NUMOBJ_GET(&tempMessage) == 0) {
         return PESinkSendNotSupported;
