@@ -163,8 +163,9 @@ bool FUSB302::runCCLineSelection() const {
     }
     osDelay(1);
 
-    // Only BC_LVL (bits 1:0) reflects the measured CC line; WAKE/ALERT (bits 2/3) do not
-    if ((fusb_read_byte(FUSB_STATUS0) & FUSB_STATUS0_BC_LVL) > 1) {
+    // Only BC_LVL (bits 1:0) reflects the measured CC line; WAKE/ALERT (bits 2/3) do not.
+    // For the last attempts also accept vRd-USB, so a Default-USB Rp source still gets a CC line.
+    if ((fusb_read_byte(FUSB_STATUS0) & FUSB_STATUS0_BC_LVL) > (attempt < 290 ? 1 : 0)) {
       /* Select the live CC line for BMC signaling; also enable AUTO_CRC */
       // TX_CC1/TX_CC2|AUTO_CRC|SPECREV0
       if (!fusb_write_byte(FUSB_SWITCHES1, measuringCC1 ? 0x25 : 0x26)) {
@@ -174,23 +175,7 @@ bool FUSB302::runCCLineSelection() const {
     }
     measuringCC1 = !measuringCC1;
   }
-  /* Nothing above vRd-USB on either line (e.g. a Default-USB Rp source): fall back to picking the
-   * higher line, so BMC TX/AUTO_CRC are always configured instead of left disabled. */
-  if (!fusb_write_byte(FUSB_SWITCHES0, 0x07)) {
-    return false;
-  }
-  osDelay(10);
-  const uint8_t cc1 = fusb_read_byte(FUSB_STATUS0) & FUSB_STATUS0_BC_LVL;
-  if (!fusb_write_byte(FUSB_SWITCHES0, 0x0B)) {
-    return false;
-  }
-  osDelay(10);
-  const uint8_t cc2 = fusb_read_byte(FUSB_STATUS0) & FUSB_STATUS0_BC_LVL;
-  const bool    use1 = cc1 > cc2;
-  if (!fusb_write_byte(FUSB_SWITCHES1, use1 ? 0x25 : 0x26)) {
-    return false;
-  }
-  return fusb_write_byte(FUSB_SWITCHES0, use1 ? 0x07 : 0x0B);
+  return true;
 }
 
 bool FUSB302::isVBUSConnected() const {
