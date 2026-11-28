@@ -291,9 +291,11 @@ PolicyEngine::policy_engine_state PolicyEngine::pe_sink_ready() {
       } else if (PD_MSGTYPE_GET(&tempMessage) == PD_MSGTYPE_EPR_MODE && PD_NUMOBJ_GET(&tempMessage) > 0) {
         const uint8_t eprAction = (tempMessage.obj[0] & PD_EPR_MODE_ACTION) >> PD_EPR_MODE_ACTION_SHIFT;
         if (eprAction == 3) {
-          is_epr = true;
-          // return PESinkReady;
-          // We start off from here, but let the message read loop run until all are read
+          // Enter Succeeded. Do NOT set is_epr here: it is set once the EPR Request is accepted
+          // (Accept handling in the wait-for-response state). Setting it now starts the keep-alive timer while the
+          // source is still sending the chunked EPR_Source_Capabilities, and the keep-alive path
+          // discards queued messages, which breaks that exchange and ends in a Hard Reset.
+          // Let the message read loop run until all are read
         } else if (eprAction == 4) {
           is_epr                     = false;
           negotiationOfEPRInProgress = false;
